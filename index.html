@@ -29,6 +29,7 @@
     user-select: none; -webkit-user-select: none;
   }
   #game { display: block; width: 100vw; height: 100vh; cursor: pointer; }
+  #fx { position: fixed; inset: 0; width: 100vw; height: 100vh; pointer-events: none; }
 
   /* ---------- HUD ---------- */
   .overlay { position: fixed; inset: 0; pointer-events: none; z-index: 10; }
@@ -105,7 +106,6 @@
     padding: calc(10px + env(safe-area-inset-top)) calc(10px + env(safe-area-inset-right))
              calc(10px + env(safe-area-inset-bottom)) calc(10px + env(safe-area-inset-left));
     background: radial-gradient(ellipse at center, rgba(30,10,60,.35), rgba(6,2,20,.82));
-    backdrop-filter: blur(2px);
   }
   .hidden { display: none !important; }
 
@@ -210,6 +210,7 @@
 </head>
 <body>
   <canvas id="game"></canvas>
+  <canvas id="fx"></canvas>
 
   <!-- Version badge (always visible) -->
   <div class="version" id="version">v1.0</div>
@@ -282,37 +283,39 @@
 "use strict";
 /* =========================================================================
    SLIDER — a one-button neon motorcycle game
-   Pure HTML5 Canvas + Web Audio API. No external libraries.
+   HTML5 Canvas + WebGL2 post-processing + Web Audio API. No external libraries.
    ========================================================================= */
 
-const VERSION = '2.2';   // bump on every released version
+const VERSION = '3.0';   // bump on every released version
 document.getElementById('version').textContent = 'v' + VERSION;
 
 const canvas = document.getElementById('game');
-const ctx = canvas.getContext('2d');
+const ctx = canvas.getContext('2d', { alpha:false });
 
 let W = 0, H = 0, DPR = 1;
 function resize() {
-  DPR = Math.min(window.devicePixelRatio || 1, 2);
+  const q = QUALITY[quality];
+  DPR = Math.min(window.devicePixelRatio || 1, q.cap) * q.scale;
   W = window.innerWidth; H = window.innerHeight;
   canvas.width = Math.floor(W * DPR);
   canvas.height = Math.floor(H * DPR);
   canvas.style.width = W + 'px';
   canvas.style.height = H + 'px';
   ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+  artCache = new Map(); gemSprite = null; skyKey = '';   // baked at the old size
+  Fx.resize(canvas.width, canvas.height);
 }
 window.addEventListener('resize', resize);
-resize();
 
 /* ---------------------------------------------------------------- palettes */
 // Each level (round) recolours the track, the vehicle and the background glow.
 const PALETTES = [
-  { name:'purple', line:'#c04bff', line2:'#7a1fd0', bg1:'#1a0940', bg2:'#0a0322', veh:'#ffd400', title:'#ff5cf0' },
-  { name:'cyan',   line:'#25e6ff', line2:'#0d7fd6', bg1:'#0a1c4a', bg2:'#050c26', veh:'#ff4fa3', title:'#7cf9ff' },
-  { name:'green',  line:'#39ff8b', line2:'#0fae66', bg1:'#08331f', bg2:'#031409', veh:'#ff5ce1', title:'#8dffb8' },
-  { name:'red',    line:'#ff4d5e', line2:'#c31a55', bg1:'#3a0a1c', bg2:'#160410', veh:'#ffe23d', title:'#ff8fa0' },
-  { name:'magenta',line:'#ff45d1', line2:'#a017c9', bg1:'#2a0940', bg2:'#100322', veh:'#5cff8f', title:'#ff9ff0' },
-  { name:'blue',   line:'#4f7dff', line2:'#1f3fd0', bg1:'#0b1440', bg2:'#040a22', veh:'#ffb03d', title:'#9fb6ff' },
+  { name:'purple', line:'#c04bff', line2:'#7a1fd0', bg1:'#1a0940', bg2:'#0a0322', veh:'#ffd400', title:'#ff5cf0', sky:'meteor' },
+  { name:'cyan',   line:'#25e6ff', line2:'#0d7fd6', bg1:'#0a1c4a', bg2:'#050c26', veh:'#ff4fa3', title:'#7cf9ff', sky:'rain' },
+  { name:'green',  line:'#39ff8b', line2:'#0fae66', bg1:'#08331f', bg2:'#031409', veh:'#ff5ce1', title:'#8dffb8', sky:'aurora' },
+  { name:'red',    line:'#ff4d5e', line2:'#c31a55', bg1:'#3a0a1c', bg2:'#160410', veh:'#ffe23d', title:'#ff8fa0', sky:'embers' },
+  { name:'magenta',line:'#ff45d1', line2:'#a017c9', bg1:'#2a0940', bg2:'#100322', veh:'#5cff8f', title:'#ff9ff0', sky:'shapes' },
+  { name:'blue',   line:'#4f7dff', line2:'#1f3fd0', bg1:'#0b1440', bg2:'#040a22', veh:'#ffb03d', title:'#9fb6ff', sky:'snow' },
 ];
 function paletteForDistance(d) {
   return PALETTES[Math.floor(d / 350) % PALETTES.length];
@@ -491,6 +494,11 @@ let nextObsX = 0;
 let curZoneKey = null;  // banner shown once per zone entry
 let particles = [];     // explosion / trail particles
 let floaters = [];      // floating praise text
+let trail = [];         // recent bike positions, drawn as a light ribbon
+let rings = [];         // expanding shock rings
+let debris = [];        // loose bike parts after a crash
+let wave = null;        // screen-space distortion {x, y, t, power, crash}
+let lean = 0;           // rider pose, see drawRider
 let lastScoreX = null;  // world x where the player crashed last run
 let bestDistance = Number(localStorage.getItem('slider_best') || 0);
 let bestGems = Number(localStorage.getItem('slider_gems') || 0);
@@ -606,10 +614,17 @@ function landedFeedback(slope){
   if (flips > 0) missionProg('flips', flips);
   if (p.airTime > 0.5) missionProg('airs', 1);
   Sound.land();
-  for (let i=0;i<10;i++){
-    const a = slope + Math.PI + (Math.random()-0.5);
-    particles.push({ x:p.x, y:p.y+p.size*0.6, vx:Math.cos(a)*120, vy:Math.sin(a)*120-40,
-      life:0.4, max:0.4, size:2+Math.random()*2, color:palette.line });
+  // sparks fan out along the line; big airs also send out a shockwave
+  const hit = Math.min(1, p.airTime/1.4);
+  for (let i=0;i<10+hit*22;i++){
+    const a = slope + (Math.random()<0.65 ? Math.PI : 0) + (Math.random()-0.5)*0.9;
+    const v = 120 + Math.random()*(120 + hit*320);
+    particles.push({ x:p.x, y:p.y+p.size*0.8, vx:Math.cos(a)*v + p.vx*0.4, vy:Math.sin(a)*v - 60 - Math.random()*120*hit,
+      life:0.45, max:0.45, size:2+Math.random()*2, streak:true, color:Math.random()<0.3 ? '#ffffff' : palette.line });
+  }
+  if (p.airTime > 0.45){
+    addRing(p.x, p.y+p.size*0.8, 60 + hit*110, 0.3, slope, palette.line);
+    wave = { x:p.x, y:p.y, t:0, power:0.006 + hit*0.014 };
   }
 }
 
@@ -733,6 +748,20 @@ function addFloater(text, x, y, color){
   floaters.push({ text, x, y, life:1.2, color:color||'#fff' });
 }
 
+function addRing(x, y, size, flat, a, color){
+  rings.push({ x, y, size, flat, a, color, t:0, max:0.5 });
+}
+
+// the bike comes apart: each piece keeps the bike's momentum plus a kick
+function breakBike(){
+  const p = player, ca = Math.cos(p.angle), sa = Math.sin(p.angle);
+  for (const [kind, ox, oy] of [['frame',0,0],['wheel',-11,8],['wheel',11,8],['rider',-2,-9]]){
+    debris.push({ kind, x:p.x + ox*ca - oy*sa, y:p.y + ox*sa + oy*ca, a:p.angle,
+      vx:p.vx*0.55 + (Math.random()-0.5)*220 + ox*8, vy:Math.min(p.vy*0.3, 0) - 160 - Math.random()*240,
+      w:(Math.random()-0.5)*16, r:kind === 'wheel' ? WHEEL_R : 6 });
+  }
+}
+
 function explode(x, y, color){
   for (let i=0;i<46;i++){
     const a = Math.random()*Math.PI*2;
@@ -740,7 +769,7 @@ function explode(x, y, color){
     particles.push({
       x, y, vx:Math.cos(a)*sp, vy:Math.sin(a)*sp - 60,
       life: 0.7 + Math.random()*0.7, max: 1.4,
-      size: 2 + Math.random()*4,
+      size: 2 + Math.random()*4, streak: i % 3 === 0,
       color: Math.random()<0.5 ? color : '#ffffff'
     });
   }
@@ -754,6 +783,7 @@ function startGame(){
   distance = 0; gems = 0; level = 0;
   palette = PALETTES[0];
   diamonds = []; particles = []; floaters = [];
+  trail = []; rings = []; debris = []; wave = null; lean = 0;
 
   startX = 400;
   player.x = startX;
@@ -784,13 +814,18 @@ function startGame(){
   overScreen.classList.add('hidden');
   garageScreen.classList.add('hidden');
   applyPalette(palette);
+  savePose();
 }
 
 function gameOver(){
   state = State.OVER;
   lastScoreX = player.x;
   Sound.crash();
-  explode(player.x, player.y, skinColor() || palette.veh);
+  const vc = skinColor() || palette.veh;
+  explode(player.x, player.y, vc);
+  breakBike();
+  addRing(player.x, player.y, 210, 1, 0, vc);
+  wave = { x:player.x, y:player.y, t:0, power:0.035, crash:true };
   // shake
   shake = 18;
   const d = Math.floor(distance);
@@ -826,7 +861,9 @@ function toMenu(){
     return done ? `<span class="mdone">&#10003; ${m.label}</span>`
                 : `<span>${pr}/${m.target} — ${m.label}</span>`;
   }).join('<br>');
-  applyPalette(PALETTES[0]);
+  palette = PALETTES[0];
+  debris = []; trail = [];
+  applyPalette(palette);
 }
 
 function renderGarage(){
@@ -912,6 +949,11 @@ function update(dt){
   if (state !== State.PLAYING) {
     // still advance particles/floaters so the explosion animates on game over
     updateEffects(dt);
+    trail.splice(0, 2);
+    if (state === State.MENU){           // slow fly-over behind the menu
+      camX += 45*dt;
+      camY += (terrainY(camX + W*0.5) - H*0.66 - camY) * Math.min(1, 1.5*dt);
+    }
     return;
   }
 
@@ -1103,6 +1145,16 @@ function update(dt){
       life:0.55, max:0.55, size:1.4+Math.random()*2,
       color: Math.random()<0.35 ? '#ffffff' : sk.sparkle });
   }
+  // light ribbon, rider pose, tyre sparks at speed
+  trail.push({ x:p.x - Math.cos(p.angle)*13, y:p.y - Math.sin(p.angle)*13 });
+  if (trail.length > 28) trail.shift();
+  lean += ((p.grounded ? (holding ? 1 : -0.2) : (holding ? -1 : 0.2)) - lean) * Math.min(1, 9*dt);
+  if (p.grounded && holding && Math.hypot(p.vx, p.vy) > 420 && Math.random() < 0.5){
+    const a = p.angle + Math.PI + 0.25 + Math.random()*0.5, v = 140 + Math.random()*220;
+    particles.push({ x:p.x - Math.cos(p.angle)*12, y:p.y - Math.sin(p.angle)*12 + 13,
+      vx:Math.cos(a)*v, vy:Math.sin(a)*v, life:0.3, max:0.3, size:1.6+Math.random(), streak:true,
+      color:Math.random()<0.4 ? '#ffffff' : palette.line });
+  }
   // turbo exhaust flame
   if (POWER.turbo > 0 && p.grounded){
     for (let i=0;i<2;i++){
@@ -1221,8 +1273,9 @@ function update(dt){
   updateEffects(dt);
 
   // HUD
-  hudScore.textContent = Math.floor(distance);
-  hudGems.textContent = gems;
+  const sc = Math.floor(distance);
+  if (sc !== shownScore) hudScore.textContent = shownScore = sc;
+  if (gems !== shownGems) hudGems.textContent = shownGems = gems;
   let ph = '';
   if (combo > 1) ph += `<span style="color:#ffd23d">&#215;${combo}</span>`;
   if (POWER.turbo   > 0) ph += `<span style="color:#ffb14d">&#9889; ${Math.ceil(POWER.turbo)}s</span>`;
@@ -1231,7 +1284,7 @@ function update(dt){
   if (POWER.shield)      ph += `<span style="color:#7ff0ff">&#128737;</span>`;
   if (ph !== lastPowerHtml){ hudPowers.innerHTML = ph; lastPowerHtml = ph; }
 }
-let lastPowerHtml = '';
+let lastPowerHtml = '', shownScore = -1, shownGems = -1;
 
 function updateEffects(dt){
   for (let i=particles.length-1;i>=0;i--){
@@ -1239,72 +1292,405 @@ function updateEffects(dt){
     q.vy += 700*dt;
     q.x += q.vx*dt; q.y += q.vy*dt;
     q.life -= dt;
-    if (q.life <= 0) particles.splice(i,1);
+    if (q.life <= 0){ particles[i] = particles[particles.length-1]; particles.pop(); }
   }
   for (let i=floaters.length-1;i>=0;i--){
     const f = floaters[i];
     f.y -= 40*dt; f.life -= dt;
     if (f.life <= 0) floaters.splice(i,1);
   }
+  const over = particles.length - QUALITY[quality].parts;
+  if (over > 0) particles.splice(0, over);
+  for (const r of rings) r.t += dt;
+  rings = rings.filter(r => r.t < r.max);
+  if (wave && (wave.t += dt) > 0.6) wave = null;
+  for (const d of debris){
+    d.vy += GRAVITY*dt; d.x += d.vx*dt; d.y += d.vy*dt; d.a += d.w*dt;
+    const floor = terrainY(d.x) - d.r;
+    if (d.y > floor && d.y < floor + 60 && !inGap(d.x)){
+      d.y = floor; d.vy = -Math.abs(d.vy)*0.42; d.vx *= 0.72;
+      d.w = d.kind === 'wheel' ? d.vx/WHEEL_R : d.w*0.55;
+    }
+  }
   if (shake > 0) shake = Math.max(0, shake - 60*dt);
 }
 
+/* ---------------------------------------------------------------- fx (WebGL2) */
+// Post-processing on a second canvas stacked over the 2D scene: bloom, landing
+// shockwave, colour split and vignette. If WebGL2 is missing or the context is
+// lost, that canvas is hidden and the plain 2D scene underneath is the game.
+const Fx = (function(){
+  const cv = document.getElementById('fx');
+  const LEVELS = 5;
+  let gl = null, down, up, comp, sceneTex, mips = [], on = true;
+
+  const VS = `#version 300 es
+  out vec2 uv;
+  void main(){ uv = vec2((gl_VertexID << 1) & 2, gl_VertexID & 2); gl_Position = vec4(uv*2.-1., 0., 1.); }`;
+  const HEAD = `#version 300 es
+  precision highp float; in vec2 uv; out vec4 o; uniform sampler2D tex;`;
+  const DOWN = HEAD + `
+  uniform vec2 px; uniform float cut;
+  void main(){
+    vec3 c = .25*(texture(tex,uv+px).rgb + texture(tex,uv-px).rgb
+                + texture(tex,uv+vec2(px.x,-px.y)).rgb + texture(tex,uv+vec2(-px.x,px.y)).rgb);
+    if (cut > 0.) c *= smoothstep(cut, cut+.4, max(c.r, max(c.g, c.b)));
+    o = vec4(c, 1.);
+  }`;
+  const UP = HEAD + `
+  uniform vec2 px; uniform float gain;
+  void main(){
+    vec3 c = texture(tex,uv).rgb*4.;
+    c += (texture(tex,uv+vec2(px.x,0.)).rgb + texture(tex,uv-vec2(px.x,0.)).rgb
+        + texture(tex,uv+vec2(0.,px.y)).rgb + texture(tex,uv-vec2(0.,px.y)).rgb)*2.;
+    c += texture(tex,uv+px).rgb + texture(tex,uv-px).rgb
+       + texture(tex,uv+vec2(px.x,-px.y)).rgb + texture(tex,uv+vec2(-px.x,px.y)).rgb;
+    o = vec4(c/16.*gain, 1.);
+  }`;
+  const COMP = HEAD + `
+  uniform sampler2D bloom; uniform float aspect, split; uniform vec4 wave; // xy, radius, strength
+  void main(){
+    vec2 asp = vec2(aspect, 1.), d = (uv - wave.xy)*asp, q = uv;
+    float r = length(d), b = (r - wave.z)*16.;
+    if (r > .001) q -= d/r/asp * exp(-b*b)*wave.w;
+    vec2 s = (q - .5)*split, v = uv - .5;
+    vec3 c = vec3(texture(tex,q+s).r, texture(tex,q).g, texture(tex,q-s).b);
+    c += texture(bloom,q).rgb*.6;
+    c *= 1. - dot(v,v)*.65;
+    c += (fract(sin(dot(gl_FragCoord.xy, vec2(12.9898,78.233)))*43758.5453) - .5)/255.; // hides banding
+    o = vec4(c, 1.);
+  }`;
+
+  function link(fs, names){
+    const p = gl.createProgram();
+    for (const [type, src] of [[gl.VERTEX_SHADER, VS], [gl.FRAGMENT_SHADER, fs]]){
+      const s = gl.createShader(type);
+      gl.shaderSource(s, src); gl.compileShader(s); gl.attachShader(p, s);
+    }
+    gl.linkProgram(p);
+    if (!gl.getProgramParameter(p, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(p));
+    const u = { p };
+    for (const n of names) u[n] = gl.getUniformLocation(p, n);
+    return u;
+  }
+  function texture(w, h){
+    const t = gl.createTexture();
+    gl.bindTexture(gl.TEXTURE_2D, t);
+    for (const k of [gl.TEXTURE_WRAP_S, gl.TEXTURE_WRAP_T]) gl.texParameteri(gl.TEXTURE_2D, k, gl.CLAMP_TO_EDGE);
+    for (const k of [gl.TEXTURE_MIN_FILTER, gl.TEXTURE_MAG_FILTER]) gl.texParameteri(gl.TEXTURE_2D, k, gl.LINEAR);
+    if (w) gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, w, h, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+    return t;
+  }
+  function init(){
+    try {
+      gl = cv.getContext('webgl2', { alpha:false, antialias:false, depth:false, failIfMajorPerformanceCaveat:true });
+      if (!gl || gl.isContextLost()){ gl = null; return; }
+      down = link(DOWN, ['tex','px','cut']);
+      up   = link(UP,   ['tex','px','gain']);
+      comp = link(COMP, ['tex','bloom','aspect','split','wave']);
+      sceneTex = texture(); mips = [];
+      gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, true);
+      gl.blendFunc(gl.ONE, gl.ONE);
+    } catch(e){ console.warn('WebGL effects off:', e); gl = null; }
+  }
+  function show(){ cv.style.display = gl && on ? 'block' : 'none'; }
+  function resize(w, h){
+    if (gl){
+      cv.width = w; cv.height = h;
+      for (const m of mips){ gl.deleteTexture(m.tex); gl.deleteFramebuffer(m.fb); }
+      mips = [];
+      for (let i = 0; i < LEVELS; i++){
+        w = Math.max(1, w >> 1); h = Math.max(1, h >> 1);
+        const tex = texture(w, h), fb = gl.createFramebuffer();
+        gl.bindFramebuffer(gl.FRAMEBUFFER, fb);
+        gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, tex, 0);
+        mips.push({ tex, fb, w, h });
+      }
+    }
+    show();
+  }
+  function pass(target, w, h, src){
+    gl.bindFramebuffer(gl.FRAMEBUFFER, target);
+    gl.viewport(0, 0, w, h);
+    gl.bindTexture(gl.TEXTURE_2D, src);
+    gl.drawArrays(gl.TRIANGLES, 0, 3);
+  }
+  function render(scene, wave, split){
+    if (!gl || !on) return;
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D, sceneTex);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, scene);
+    gl.useProgram(down.p);
+    let src = { tex:sceneTex, w:cv.width, h:cv.height };
+    for (const m of mips){
+      gl.uniform2f(down.px, .5/src.w, .5/src.h);
+      gl.uniform1f(down.cut, src.tex === sceneTex ? .5 : 0);
+      pass(m.fb, m.w, m.h, src.tex);
+      src = m;
+    }
+    gl.useProgram(up.p); gl.enable(gl.BLEND);
+    gl.uniform1f(up.gain, .8);
+    for (let i = mips.length - 1; i > 0; i--){
+      const s = mips[i], d = mips[i-1];
+      gl.uniform2f(up.px, 1/s.w, 1/s.h);
+      pass(d.fb, d.w, d.h, s.tex);
+    }
+    gl.disable(gl.BLEND);
+    gl.useProgram(comp.p);
+    gl.uniform1i(comp.bloom, 1);
+    gl.uniform1f(comp.aspect, cv.width/cv.height);
+    gl.uniform1f(comp.split, split);
+    gl.uniform4f(comp.wave, wave[0], wave[1], wave[2], wave[3]);
+    gl.activeTexture(gl.TEXTURE1); gl.bindTexture(gl.TEXTURE_2D, mips[0].tex);
+    gl.activeTexture(gl.TEXTURE0);
+    pass(null, cv.width, cv.height, sceneTex);
+  }
+  cv.addEventListener('webglcontextlost', e => { e.preventDefault(); gl = null; show(); });
+  cv.addEventListener('webglcontextrestored', () => { init(); resize(canvas.width, canvas.height); });
+  init();
+  return { render, resize, enable(v){ on = v; }, get active(){ return !!gl && on; } };
+})();
+
+/* ---------------------------------------------------------------- quality */
+// Drops resolution, particle count and finally bloom when frames run long.
+const CALM = matchMedia('(prefers-reduced-motion: reduce)').matches;
+const QUALITY = [
+  { cap:1,   scale:0.7, bloom:false, parts:90,  deco:0.4 },
+  { cap:1.5, scale:0.85, bloom:true, parts:170, deco:0.7 },
+  { cap:2,   scale:1,   bloom:true,  parts:320, deco:1 },
+];
+let quality = 2;
+function setQuality(q){ quality = q; Fx.enable(QUALITY[q].bloom); resize(); }
+
+const autoQuality = { sum:0, n:0, skip:30, firstAvg:0, locked:false };
+function watchFrame(ms){
+  const a = autoQuality;
+  if (a.locked || state !== State.PLAYING || ms > 250) return;
+  if (a.skip > 0){ a.skip--; return; }
+  a.sum += ms;
+  if (++a.n < 90) return;
+  const avg = a.sum / a.n;
+  a.sum = 0; a.n = 0;
+  if (avg < 21) return;
+  if (quality > 0){
+    if (!a.firstAvg) a.firstAvg = avg;
+    a.skip = 30;
+    setQuality(quality - 1);
+  } else {
+    // Lowest tier and still no faster: the display itself is capped (e.g. a
+    // 30 Hz battery saver), so looks were lost for nothing — give them back.
+    if (avg > a.firstAvg * 0.85) setQuality(2);
+    a.locked = true;
+  }
+}
+
+/* ---------------------------------------------------------------- baked art */
+// Everything static is drawn once into small canvases and then just copied.
+function toRgb(hex){ const n = parseInt(hex.slice(1), 16); return [n >> 16, (n >> 8) & 255, n & 255]; }
+function mix(a, b, t){
+  const p = toRgb(a), q = toRgb(b);
+  return '#' + p.map((v, i) => Math.round(v + (q[i] - v)*t).toString(16).padStart(2, '0')).join('');
+}
+function bake(w, h, scale, paint){
+  const c = document.createElement('canvas');
+  c.width = Math.max(1, Math.round(w*scale)); c.height = Math.max(1, Math.round(h*scale));
+  const g = c.getContext('2d');
+  g.scale(scale, scale);
+  paint(g);
+  return c;
+}
+const glowCache = new Map();
+function glowSprite(color){
+  let c = glowCache.get(color);
+  if (!c){
+    c = bake(64, 64, 1, g => {
+      const r = g.createRadialGradient(32,32,0,32,32,32);
+      r.addColorStop(0, hexA(color, 1)); r.addColorStop(0.18, hexA(color, 0.6));
+      r.addColorStop(0.45, hexA(color, 0.18)); r.addColorStop(1, hexA(color, 0));
+      g.fillStyle = r; g.fillRect(0,0,64,64);
+    });
+    glowCache.set(color, c);
+  }
+  return c;
+}
+// cheap stand-in for shadowBlur: an additive soft blob (fixed colours only)
+function halo(color, x, y, r, alpha){
+  const a = ctx.globalAlpha;
+  ctx.globalCompositeOperation = 'lighter'; ctx.globalAlpha = a*alpha;
+  ctx.drawImage(glowSprite(color), x - r, y - r, r*2, r*2);
+  ctx.globalCompositeOperation = 'source-over'; ctx.globalAlpha = a;
+}
+
+const TILE_W = 1200;            // skyline tiles repeat every TILE_W px
+let artCache = new Map();       // palette -> { sun, hills, city, haze, aurora }
+function artFor(p){
+  let a = artCache.get(p);
+  if (a) return a;
+  const seed = PALETTES.indexOf(p)*31 + 5;
+  const R = Math.min(W, H)*0.23, hillH = H*0.24, cityH = H*0.17;
+  a = { R, hillH, cityH };
+
+  a.sun = bake(R*3, R*3, DPR, g => {
+    const c = R*1.5;
+    const h = g.createRadialGradient(c,c,R*0.7,c,c,c);
+    h.addColorStop(0, hexA(p.line, 0.28)); h.addColorStop(1, hexA(p.line, 0));
+    g.fillStyle = h; g.fillRect(0,0,R*3,R*3);
+    const f = g.createLinearGradient(0,c-R,0,c+R);
+    f.addColorStop(0, p.title); f.addColorStop(0.5, p.line); f.addColorStop(1, p.line2);
+    g.save();
+    g.beginPath(); g.arc(c,c,R,0,6.283); g.clip();
+    g.fillStyle = mix(p.bg1, p.line2, 0.25); g.fillRect(c-R,c-R,R*2,R*2);
+    // solid cap, then bands that thin out towards the horizon
+    g.fillStyle = f; g.globalAlpha = 0.5;
+    g.fillRect(c-R, c-R, R*2, R*0.72);
+    for (let i = 0; i < 8; i++) g.fillRect(c-R, c - R*0.24 + i*R*0.15, R*2, R*0.115*(1 - i*0.1));
+    g.restore();
+  });
+
+  a.hills = bake(TILE_W, hillH, DPR, g => {
+    const n = 15, pts = [];
+    for (let i = 0; i <= n; i++)
+      pts.push([i*TILE_W/n, hillH*(1 - (i%2 ? 0.55 + hash(seed + i%n)*0.42 : 0.16 + hash(seed + i%n)*0.3))]);
+    pts[n][1] = pts[0][1];
+    const f = g.createLinearGradient(0,0,0,hillH);
+    f.addColorStop(0, mix(p.bg1, p.line2, 0.42)); f.addColorStop(1, p.bg2);
+    g.beginPath(); g.moveTo(0, hillH);
+    for (const [x,y] of pts) g.lineTo(x,y);
+    g.lineTo(TILE_W, hillH); g.closePath(); g.fillStyle = f; g.fill();
+    // wireframe facets
+    g.strokeStyle = p.line2; g.lineJoin = 'round';
+    g.globalAlpha = 0.45; g.lineWidth = 1; g.beginPath();
+    for (let i = 1; i < n; i++) for (const k of [-0.7, 0.05, 0.8]){
+      g.moveTo(pts[i][0], pts[i][1]); g.lineTo(pts[i][0] + k*TILE_W/n, hillH);
+    }
+    g.stroke();
+    g.strokeStyle = p.line; g.globalAlpha = 0.75; g.lineWidth = 1.6; g.beginPath();
+    pts.forEach(([x,y], i) => i ? g.lineTo(x,y) : g.moveTo(x,y));
+    g.stroke();
+  });
+
+  a.city = bake(TILE_W, cityH, DPR, g => {
+    let x = 0, i = 0;
+    while (x < TILE_W){
+      let w = 26 + hash(seed + i*3.3)*52;
+      if (TILE_W - x - w < 26) w = TILE_W - x;
+      const h = cityH*(0.2 + Math.pow(hash(seed + i*7.7), 1.6)*0.72), y = cityH - h;
+      const f = g.createLinearGradient(0,y,0,cityH);
+      f.addColorStop(0, mix(p.bg2, p.line2, 0.24)); f.addColorStop(1, p.bg2);
+      g.globalAlpha = 1; g.fillStyle = f; g.fillRect(x, y, w, h);
+      g.fillStyle = p.line; g.globalAlpha = 0.6; g.fillRect(x, y, w, 1.4);
+      if (hash(seed + i*5.1) > 0.7){ g.fillRect(x + w/2, Math.max(0, y-16), 1.4, 16); }
+      for (let wy = y+7, r = 0; wy < cityH-4; wy += 8, r++)
+        for (let wx = x+5, k = 0; wx < x+w-6; wx += 7, k++){
+          const q = hash(seed + i*91 + r*17.3 + k*5.9);
+          if (q < 0.66) continue;
+          g.fillStyle = q > 0.93 ? p.title : p.line;
+          g.globalAlpha = 0.2 + (q - 0.66)*1.5;
+          g.fillRect(wx, wy, 3, 3.6);
+        }
+      x += w; i++;
+    }
+  });
+
+  a.haze = bake(4, 160, 1, g => {
+    const f = g.createLinearGradient(0,0,0,160);
+    f.addColorStop(0, hexA(p.line,0)); f.addColorStop(0.48, hexA(p.line,0.34));
+    f.addColorStop(0.5, hexA(p.line,0.6)); f.addColorStop(0.54, hexA(p.line,0.2)); f.addColorStop(1, hexA(p.line,0));
+    g.fillStyle = f; g.fillRect(0,0,4,160);
+  });
+  a.curtain = bake(4, 200, 1, g => {
+    const f = g.createLinearGradient(0,0,0,200);
+    f.addColorStop(0, hexA(p.title,0)); f.addColorStop(0.75, hexA(p.line,0.8)); f.addColorStop(1, hexA(p.line,0));
+    g.fillStyle = f; g.fillRect(0,0,4,200);
+  });
+  artCache.set(p, a);
+  return a;
+}
+let gemSprite = null;
+function bakeGem(){
+  return bake(40, 48, DPR, g => {
+    const r = g.createRadialGradient(20,24,2,20,24,20);
+    r.addColorStop(0, 'rgba(191,233,255,.75)'); r.addColorStop(1, 'rgba(191,233,255,0)');
+    g.fillStyle = r; g.fillRect(0,0,40,48);
+    g.translate(20,24);
+    const tri = (c, ...p) => { g.fillStyle = c; g.beginPath(); g.moveTo(p[0],p[1]); g.lineTo(p[2],p[3]); g.lineTo(p[4],p[5]); g.closePath(); g.fill(); };
+    tri('#ffffff', 0,-13, 0,-2, -9,-2);  tri('#cfeeff', 0,-13, 9,-2, 0,-2);
+    tri('#a9dcff', 0,13, -9,-2, 0,-2);   tri('#6fb8f2', 0,13, 9,-2, 0,-2);
+    g.strokeStyle = '#ffffff'; g.lineWidth = 1; g.lineJoin = 'round';
+    g.beginPath(); g.moveTo(0,-13); g.lineTo(9,-2); g.lineTo(0,13); g.lineTo(-9,-2); g.closePath(); g.stroke();
+  });
+}
+
 /* ---------------------------------------------------------------- render */
-function draw(){
-  ctx.clearRect(0,0,W,H);
+// Colours actually on screen: they glide between palettes on a level change.
+let col = PALETTES[0], palFrom = PALETTES[0], palTo = PALETTES[0], palT = 1;
+let now = 0;                    // seconds, set once per frame
+let skyFill = null, skyKey = '';
+function advancePalette(dt){
+  if (palette !== palTo){ palFrom = palTo; palTo = palette; palT = 0; }
+  if (palT >= 1) return;
+  palT = Math.min(1, palT + dt/1.6);
+  if (palT >= 1){ col = palTo; return; }
+  const k = palT*palT*(3 - 2*palT);
+  col = {};
+  for (const n of ['line','line2','bg1','bg2','veh']) col[n] = mix(palFrom[n], palTo[n], k);
+}
+const wrap = (v, m) => ((v % m) + m) % m;
+const snap = v => Math.round(v*DPR)/DPR;   // whole device pixels: no seams between tiles
 
-  // background gradient
-  const g = ctx.createLinearGradient(0,0,0,H);
-  g.addColorStop(0, palette.bg1);
-  g.addColorStop(1, palette.bg2);
-  ctx.fillStyle = g;
-  ctx.fillRect(0,0,W,H);
-
+function draw(dt){
+  now = performance.now()/1000;
+  advancePalette(dt);
   drawBackdrop();
 
   ctx.save();
-  if (shake > 0){
+  if (shake > 0 && !CALM){
     ctx.translate((Math.random()-0.5)*shake, (Math.random()-0.5)*shake);
   }
-
+  drawTrail();
   drawTerrain();
   drawObstacles();
   drawDiamonds();
   drawPowerups();
   drawHoops();
   drawLastScore();
+  drawRings();
   drawParticles();
   drawGhost();
-  if (state === State.PLAYING || (state===State.OVER)) {
-    // hide the bike once it has exploded
-    if (state === State.PLAYING) drawVehicle();
-  }
+  if (state === State.PLAYING) drawVehicle();
+  drawDebris();
   drawFloaters();
-
   ctx.restore();
 
+  drawWeather(true);
   drawZoneFx();
+
+  let wv = [0,0,0,0], split = 0;
+  if (wave && !CALM){
+    const t = wave.t/0.6;
+    wv = [(wave.x - camX)/W, 1 - (wave.y - camY)/H, 0.05 + t*0.75, wave.power*(1-t)*(1-t)];
+    if (wave.crash) split = 0.022*(1-t);
+  }
+  Fx.render(canvas, wv, split);
 }
 
 function drawObstacles(){
-  const t = performance.now()/1000;
   for (const o of obstacles){
     if (o.hit) continue;
     const sx = o.x - camX;
     if (sx < -30 || sx > W+30) continue;
     const sy = terrainY(o.x) - camY;
     const e = obsExt(o);
-    const pulse = 0.75 + 0.25*Math.sin(t*6 + o.x);
+    const pulse = 0.75 + 0.25*Math.sin(now*6 + o.x);
     ctx.save();
     ctx.translate(sx, sy);
     ctx.rotate(terrainSlope(o.x));
     // base marker — always visible so you know where the spike will pop up
-    ctx.shadowBlur = 10; ctx.shadowColor = '#ff3b5c';
+    halo('#ff3b5c', 0, -10*e, 16 + 18*e, 0.5 + 0.3*e);
     ctx.fillStyle = '#ff3b5c'; ctx.globalAlpha = 0.5 + 0.3*e;
     ctx.fillRect(-8, -2, 16, 3);
     // the spike itself, scaled by its extension
     if (e > 0.03){
-      ctx.shadowBlur = 14;
       ctx.globalAlpha = pulse * (0.35 + 0.65*e);
       ctx.beginPath(); ctx.moveTo(-9,0); ctx.lineTo(0,-26*e); ctx.lineTo(9,0); ctx.closePath(); ctx.fill();
       ctx.fillStyle = '#ffffff'; ctx.globalAlpha = pulse * 0.9 * e;
@@ -1326,56 +1712,170 @@ function drawZoneFx(){
     g.addColorStop(1, 'rgba(3,1,12,0.93)');
     ctx.fillStyle = g;
     ctx.fillRect(0, 0, W, H);
+    if (state === State.PLAYING){
+      ctx.save(); ctx.translate(sx, sy); ctx.rotate(player.angle);
+      drawHeadlight(0.8);
+      ctx.restore();
+    }
   } else {
-    // storm — cold tint and the odd lightning flash
+    // storm — cold tint, driving rain and the odd lightning flash
     ctx.fillStyle = 'rgba(40,60,120,0.12)';
     ctx.fillRect(0, 0, W, H);
-    if (Math.random() < 0.02){
+    WEATHER.rain.paint(1, '#8fb4ff');
+    if (!CALM && hash(Math.floor(now*12)) < 0.08){
       ctx.fillStyle = 'rgba(255,255,255,0.16)';
       ctx.fillRect(0, 0, W, H);
     }
   }
 }
 
-function drawBackdrop(){
-  // faint perspective grid + geometric shapes
-  ctx.save();
-  ctx.globalAlpha = 0.12;
-  ctx.strokeStyle = palette.line;
-  ctx.lineWidth = 1;
-  const horizon = H*0.30 - (camY*0.04);
-  // vertical converging lines
-  for (let i=-10;i<=10;i++){
-    const vx = W*0.5 + i * (W*0.10);
+// One signature sky detail per palette. `front` ones are drawn over the scene.
+const count = n => Math.round(n*QUALITY[quality].deco);
+const WEATHER = {
+  meteor: { paint(a){
+    const k = Math.floor(now/1.7), f = (now/1.7 - k)*2.4;
+    if (f > 1) return;
+    const x = W*(0.25 + hash(k)*0.8) - f*W*0.3, y = H*0.05 + hash(k+9)*H*0.16 + f*H*0.14;
+    const g = ctx.createLinearGradient(x, y, x + 130, y - 60);
+    g.addColorStop(0, 'rgba(255,255,255,.9)'); g.addColorStop(1, 'rgba(255,255,255,0)');
+    ctx.globalAlpha = a*Math.sin(f*Math.PI); ctx.strokeStyle = g; ctx.lineWidth = 2;
+    ctx.beginPath(); ctx.moveTo(x,y); ctx.lineTo(x+130, y-60); ctx.stroke();
+  }},
+  rain: { front:true, paint(a, color){
+    ctx.globalAlpha = 0.32*a; ctx.strokeStyle = color; ctx.lineWidth = 1.2;
     ctx.beginPath();
-    ctx.moveTo(W*0.5, horizon);
-    ctx.lineTo(vx, H);
+    for (let i = count(80); i--;){
+      const v = 750 + hash(i+0.5)*450;
+      const x = wrap(hash(i)*W*3 - camX*0.6 - now*v*0.16, W+40) - 20;
+      const y = wrap(hash(i+50)*H*3 + now*v, H+60) - 30;
+      ctx.moveTo(x, y); ctx.lineTo(x + 4.5, y - 28);
+    }
     ctx.stroke();
+  }},
+  aurora: { paint(a, color, art){
+    const n = count(100), hz = horizonY();
+    ctx.globalCompositeOperation = 'lighter';
+    for (let b = 0; b < 2; b++) for (let i = 0; i < n; i++){
+      const x0 = snap(i*W/n), x1 = snap((i+1)*W/n), u = x0*0.004 + b*2.1 - camX*0.0002;
+      const h = hz*(0.42 + 0.14*Math.sin(u*2.3 - now*0.5));
+      const y = hz*(0.12 + b*0.13) + Math.sin(u + now*0.35)*hz*0.09 + Math.sin(u*2.7 - now*0.22)*hz*0.05;
+      ctx.globalAlpha = a*(0.2 + 0.13*Math.sin(u*5 + now*0.9));
+      ctx.drawImage(art.curtain, x0, y, x1 - x0, h);
+    }
+  }},
+  embers: { front:true, paint(a, color){
+    ctx.globalCompositeOperation = 'lighter';
+    const s = glowSprite(color);
+    for (let i = count(46); i--;){
+      const v = 30 + hash(i+0.5)*70, r = 3 + hash(i+3)*6;
+      const x = wrap(hash(i)*W*3 - camX*(0.2 + hash(i+7)*0.5) + Math.sin(now*0.8 + i)*18, W+40) - 20;
+      const y = H + 20 - wrap(hash(i+50)*H*3 + now*v, H+40);
+      ctx.globalAlpha = a*(0.45 + 0.4*Math.sin(now*5 + i*1.7));
+      ctx.drawImage(s, x-r, y-r, r*2, r*2);
+    }
+  }},
+  shapes: { paint(a, color){
+    ctx.strokeStyle = color; ctx.lineWidth = 1.6; ctx.globalAlpha = 0.4*a;
+    ctx.beginPath();
+    for (let i = 0; i < 7; i++){
+      const s = 16 + hash(i+2)*34, t = now*(0.2 + hash(i)*0.3) + i;
+      const x = wrap(i*457 - camX*0.08 - now*6, W+200) - 100, y = H*(0.08 + hash(i+5)*0.26);
+      for (const q of [s, s*0.6]) for (let k = 0; k <= 4; k++){
+        const px = x + Math.cos(t + k*Math.PI/2)*q*0.75, py = y + Math.sin(t + k*Math.PI/2)*q;
+        if (k) ctx.lineTo(px,py); else ctx.moveTo(px,py);
+      }
+    }
+    ctx.stroke();
+  }},
+  snow: { front:true, paint(a){
+    const s = glowSprite('#dfe9ff');
+    for (let i = count(70); i--;){
+      const z = hash(i+3), r = 2.5 + z*4;
+      const x = wrap(hash(i)*W*3 - camX*(0.15 + z*0.5) + Math.sin(now*0.7 + i)*22, W+40) - 20;
+      const y = wrap(hash(i+50)*H*3 + now*(28 + z*55), H+40) - 20;
+      ctx.globalAlpha = a*(0.35 + z*0.4);
+      ctx.drawImage(s, x-r, y-r, r*2, r*2);
+    }
+  }},
+};
+function eachPalette(fn){            // both palettes while a level change fades
+  if (palT < 1) fn(palFrom, 1);
+  fn(palTo, palT);
+}
+function drawWeather(front){
+  eachPalette((p, a) => {
+    const w = WEATHER[p.sky];
+    if (!!w.front !== front) return;
+    ctx.save();
+    w.paint(p === palFrom && palT < 1 ? 1 - palT : a, p.line, artFor(p));
+    ctx.restore();
+  });
+}
+
+function horizonY(){ return H*0.47 - camY*0.04; }
+function drawBackdrop(){
+  const key = col.bg1 + col.bg2 + H;
+  if (key !== skyKey){
+    skyFill = ctx.createLinearGradient(0,0,0,H);
+    skyFill.addColorStop(0, col.bg2);
+    skyFill.addColorStop(0.47, mix(col.bg1, col.line2, 0.22));
+    skyFill.addColorStop(0.5, col.bg1);
+    skyFill.addColorStop(1, col.bg2);
+    skyKey = key;
   }
-  // horizontal lines receding
-  for (let i=1;i<=8;i++){
-    const yy = horizon + (H-horizon) * (i/8)*(i/8);
-    ctx.beginPath(); ctx.moveTo(0,yy); ctx.lineTo(W,yy); ctx.stroke();
+  ctx.fillStyle = skyFill;
+  ctx.fillRect(0,0,W,H);
+
+  const hz = snap(horizonY()), vpX = W*0.62;
+
+  // twinkling stars
+  ctx.save();
+  ctx.fillStyle = '#ffffff';
+  for (let i = count(110); i--;){
+    const s = 0.8 + hash(i+9)*1.4;
+    ctx.globalAlpha = (0.25 + hash(i+4)*0.5)*(0.7 + 0.3*Math.sin(now*(1 + hash(i)*2) + i));
+    ctx.fillRect(wrap(hash(i)*W*2 - camX*0.008, W), hash(i+70)*hz*0.92, s, s);
   }
   ctx.restore();
 
-  // a couple of dim geometric diamonds drifting in the far background
-  ctx.save();
-  ctx.globalAlpha = 0.08;
-  ctx.fillStyle = palette.line;
-  for (let i=0;i<5;i++){
-    const bx = ((i*457 - camX*0.15) % (W+300) + W+300) % (W+300) - 150;
-    const by = H*0.2 + (i*137 % (H*0.4));
-    const s = 40 + (i*23)%60;
-    ctx.save(); ctx.translate(bx,by); ctx.rotate(0.6);
-    ctx.fillRect(-s/2,-s/2,s,s); ctx.restore();
+  drawWeather(false);
+
+  // sun, hills and skyline — each layer slides at its own speed
+  eachPalette((p, a) => {
+    const art = artFor(p);
+    ctx.globalAlpha = a;
+    ctx.drawImage(art.sun, vpX - art.R*1.5, hz - art.R*2.25, art.R*3, art.R*3);
+    for (const [img, h, par] of [[art.hills, art.hillH, 0.05], [art.city, art.cityH, 0.13]]){
+      const w = img.width/DPR;
+      for (let x = snap(-wrap(camX*par, w)); x < W; x += w) ctx.drawImage(img, x, hz - img.height/DPR, w, img.height/DPR);
+    }
+  });
+  ctx.globalAlpha = 1;
+
+  // floor: covers the layers' feet, then a grid that scrolls with the ride
+  ctx.fillStyle = col.bg2;
+  ctx.fillRect(0, hz, W, H - hz);
+  ctx.strokeStyle = col.line; ctx.lineWidth = 1;
+  const gap = W*0.15, off = wrap(camX*0.55, gap), depth = H - hz;
+  ctx.globalAlpha = 0.26;
+  ctx.beginPath();
+  for (let i = -13; i <= 13; i++){
+    const bx = vpX + i*gap - off;
+    // start a little below the horizon so lines don't clump at the vanishing point
+    ctx.moveTo(vpX + (bx - vpX)*0.06, hz + depth*0.06); ctx.lineTo(bx, H);
   }
-  ctx.restore();
+  for (let i = 1; i <= 10; i++){
+    const yy = hz + depth*(i/10)*(i/10);
+    ctx.moveTo(0,yy); ctx.lineTo(W,yy);
+  }
+  ctx.stroke();
+  eachPalette((p, a) => { ctx.globalAlpha = a; ctx.drawImage(artFor(p).haze, 0, hz - 80, W, 160); });
+  ctx.globalAlpha = 1;
 }
 
 function drawTerrain(){
   const step = 6;
-  const startWX = camX - 40;
+  const startWX = Math.floor((camX - 40)/(step*2))*step*2;   // fixed world samples: no shimmer
   const endWX = camX + W + 40;
 
   // split the line into solid runs separated by gaps (chasms)
@@ -1384,102 +1884,102 @@ function drawTerrain(){
   for (let wx = startWX; wx <= endWX; wx += step){
     if (inGap(wx)){ cur = null; continue; }
     if (!cur){ cur = []; runs.push(cur); }
-    cur.push(wx);
+    // every other sample is enough for a smooth curve, except at a chasm's lip
+    else if (wx % (step*2) && !inGap(wx + step)) continue;
+    cur.push(wx, terrainY(wx));
   }
 
-  const fg = ctx.createLinearGradient(0, H*0.4, 0, H);
-  fg.addColorStop(0, hexA(palette.line, 0.14));
-  fg.addColorStop(1, hexA(palette.line, 0.0));
+  const fg = ctx.createLinearGradient(0, H*0.35, 0, H);
+  fg.addColorStop(0, hexA(mix(col.bg2, col.line, 0.36), 0.74));
+  fg.addColorStop(0.6, hexA(mix(col.bg2, col.line2, 0.18), 0.68));
+  fg.addColorStop(1, hexA(col.bg2, 0.6));
 
   for (const run of runs){
-    if (run.length < 2) continue;
-    ctx.beginPath();
-    for (let i = 0; i < run.length; i++){
-      const sx = run[i] - camX, sy = terrainY(run[i]) - camY;
-      if (i === 0) ctx.moveTo(sx, sy); else ctx.lineTo(sx, sy);
-    }
-    // glow (wide, soft)
-    ctx.save();
-    ctx.lineJoin = 'round'; ctx.lineCap = 'round';
-    ctx.shadowBlur = 26; ctx.shadowColor = palette.line;
-    ctx.strokeStyle = palette.line2; ctx.lineWidth = 12; ctx.globalAlpha = 0.55;
-    ctx.stroke();
-    // bright core
-    ctx.shadowBlur = 18; ctx.shadowColor = palette.line;
-    ctx.strokeStyle = palette.line; ctx.lineWidth = 5; ctx.globalAlpha = 1;
-    ctx.stroke();
-    // white hot centre
-    ctx.shadowBlur = 6;
-    ctx.strokeStyle = '#ffffff'; ctx.lineWidth = 1.6; ctx.globalAlpha = 0.7;
-    ctx.stroke();
-    ctx.restore();
+    const n = run.length;
+    if (n < 4) continue;
+    const x0 = run[0] - camX, x1 = run[n-2] - camX;
+    const line = new Path2D();
+    line.moveTo(x0, run[1] - camY);
+    for (let i = 2; i < n - 2; i += 2)
+      line.quadraticCurveTo(run[i] - camX, run[i+1] - camY, (run[i] + run[i+2])/2 - camX, (run[i+1] + run[i+3])/2 - camY);
+    line.lineTo(x1, run[n-1] - camY);
 
-    // soft fill under this run
+    // body of the hill: hides part of the backdrop so the line reads clearly
+    const body = new Path2D(line);
+    body.lineTo(x1, H + 20); body.lineTo(x0, H + 20); body.closePath();
     ctx.save();
-    ctx.lineTo(run[run.length-1] - camX, H);
-    ctx.lineTo(run[0] - camX, H);
-    ctx.closePath();
-    ctx.fillStyle = fg;
-    ctx.fill();
-    ctx.restore();
+    ctx.fillStyle = fg; ctx.fill(body);
+
+    // glow built from stacked translucent strokes (shadowBlur was most of the frame)
+    // with bloom on, the wide soft part comes from the bloom pass instead
+    ctx.lineJoin = 'bevel'; ctx.lineCap = 'round';
+    ctx.globalCompositeOperation = 'lighter';
+    for (const [w, a, c] of Fx.active ? [[15,0.30,col.line2]] : [[34,0.06,col.line],[22,0.10,col.line],[13,0.30,col.line2]]){
+      ctx.strokeStyle = c; ctx.lineWidth = w; ctx.globalAlpha = a; ctx.stroke(line);
+    }
+    ctx.globalCompositeOperation = 'source-over';
+    ctx.strokeStyle = col.line; ctx.lineWidth = 5; ctx.globalAlpha = 1; ctx.stroke(line);
+    ctx.strokeStyle = '#ffffff'; ctx.lineWidth = 1.6; ctx.globalAlpha = 0.75; ctx.stroke(line);
 
     // bright end-caps where the line breaks off into a chasm
-    ctx.save();
-    ctx.fillStyle = '#ffffff';
-    ctx.shadowBlur = 14; ctx.shadowColor = palette.line;
-    if (run[0] > startWX + step){
-      ctx.beginPath(); ctx.arc(run[0]-camX, terrainY(run[0])-camY, 3.4, 0, 6.283); ctx.fill();
-    }
-    if (run[run.length-1] < endWX - step){
-      const wx = run[run.length-1];
-      ctx.beginPath(); ctx.arc(wx-camX, terrainY(wx)-camY, 3.4, 0, 6.283); ctx.fill();
+    ctx.globalAlpha = 1; ctx.fillStyle = '#ffffff';
+    for (const [x, y, broken] of [[x0, run[1]-camY, run[0] > startWX + step], [x1, run[n-1]-camY, run[n-2] < endWX - step*2]]){
+      if (!broken) continue;
+      halo('#ffffff', x, y, 20, 0.7);
+      ctx.beginPath(); ctx.arc(x, y, 3.4, 0, 6.283); ctx.fill();
     }
     ctx.restore();
   }
 }
 
-function drawPowerups(){
-  const t = performance.now()/1000;
-  for (const u of powerups){
-    if (u.got) continue;
-    const sx = u.x - camX, sy = u.y - camY + Math.sin(t*2 + u.ph)*4;
-    if (sx < -40 || sx > W+40) continue;
-    const cfg = POWER_STYLE[u.type];
+// ribbon of light left behind the bike
+function drawTrail(){
+  const n = trail.length;
+  if (n < 3) return;
+  const a = trail[0], b = trail[n-1], c = trailColor();
+  const g = ctx.createLinearGradient(a.x-camX, a.y-camY, b.x-camX, b.y-camY);
+  g.addColorStop(0, hexA(c, 0)); g.addColorStop(1, hexA(c, POWER.turbo > 0 ? 0.85 : 0.55));
+  const top = [], bot = [];
+  for (let i = 0; i < n; i++){
+    const p = trail[Math.max(0,i-1)], q = trail[Math.min(n-1,i+1)];
+    const dx = q.x - p.x, dy = q.y - p.y, l = Math.hypot(dx,dy) || 1;
+    const w = (i/(n-1))*(POWER.turbo > 0 ? 6.5 : 4);
+    const x = trail[i].x - camX, y = trail[i].y - camY;
+    top.push(x - dy/l*w, y + dx/l*w); bot.push(x + dy/l*w, y - dx/l*w);
+  }
+  ctx.save();
+  ctx.globalCompositeOperation = 'lighter'; ctx.fillStyle = g;
+  ctx.beginPath(); ctx.moveTo(top[0], top[1]);
+  for (let i = 2; i < n*2; i += 2) ctx.lineTo(top[i], top[i+1]);
+  for (let i = n*2 - 2; i >= 0; i -= 2) ctx.lineTo(bot[i], bot[i+1]);
+  ctx.fill('nonzero');
+  ctx.restore();
+}
+function trailColor(){ return skinDef().sparkle || skinColor() || col.veh; }
+
+function drawRings(){
+  for (const r of rings){
+    const t = r.t/r.max;
     ctx.save();
-    ctx.translate(sx, sy);
-    // glowing orb
-    ctx.shadowBlur = 18; ctx.shadowColor = cfg.color;
-    ctx.fillStyle = hexA(cfg.color, 0.25);
-    ctx.beginPath(); ctx.arc(0, 0, 14, 0, 6.283); ctx.fill();
-    ctx.fillStyle = cfg.color;
-    ctx.beginPath(); ctx.arc(0, 0, 10, 0, 6.283); ctx.fill();
-    // rotating dashed ring
-    ctx.save();
-    ctx.rotate(t*1.5 + u.ph);
-    ctx.strokeStyle = cfg.color; ctx.lineWidth = 2; ctx.setLineDash([5,6]);
-    ctx.beginPath(); ctx.arc(0, 0, 17, 0, 6.283); ctx.stroke();
-    ctx.restore();
-    // icon
-    ctx.shadowBlur = 0; ctx.fillStyle = '#ffffff'; ctx.strokeStyle = '#ffffff';
-    drawPowerIcon(u.type, cfg.color);
+    ctx.translate(r.x - camX, r.y - camY); ctx.rotate(r.a);
+    ctx.globalCompositeOperation = 'lighter';
+    ctx.strokeStyle = r.color; ctx.globalAlpha = (1-t)*0.9; ctx.lineWidth = 1 + 5*(1-t);
+    const R = r.size*(1 - (1-t)*(1-t));
+    ctx.beginPath(); ctx.ellipse(0, 0, R, R*r.flat, 0, 0, 6.283); ctx.stroke();
     ctx.restore();
   }
 }
 
-function drawHoops(){
-  const t = performance.now()/1000;
-  for (const hp of hoops){
-    if (hp.got) continue;
-    const sx = hp.x - camX, sy = hp.y - camY + Math.sin(t*2 + hp.ph)*3;
-    if (sx < -30 || sx > W+30) continue;
+// the wrecked bike: loose parts tumbling along the line
+function drawDebris(){
+  if (!debris.length) return;
+  const vc = skinColor() || palette.veh;
+  for (const d of debris){
     ctx.save();
-    ctx.translate(sx, sy);
-    ctx.shadowBlur = 16; ctx.shadowColor = '#ffd23d';
-    ctx.strokeStyle = '#ffd23d'; ctx.lineWidth = 4;
-    ctx.beginPath(); ctx.ellipse(0, 0, 8, 32, 0, 0, 6.283); ctx.stroke();
-    ctx.shadowBlur = 6;
-    ctx.strokeStyle = '#ffffff'; ctx.lineWidth = 1.4; ctx.globalAlpha = 0.8;
-    ctx.beginPath(); ctx.ellipse(0, 0, 8, 32, 0, 0, 6.283); ctx.stroke();
+    ctx.translate(d.x - camX, d.y - camY); ctx.rotate(d.a);
+    if (d.kind === 'wheel') drawWheel(0, 0, WHEEL_R, vc, 0);
+    else if (d.kind === 'rider'){ ctx.translate(2, 9); drawRider(vc, 0); }
+    else drawBike(vc, 0, 0, true);
     ctx.restore();
   }
 }
@@ -1510,24 +2010,58 @@ function drawPowerIcon(type, color){
   }
 }
 
-function drawDiamonds(){
-  for (const d of diamonds){
-    if (d.got) continue;
-    const sx = d.x - camX;
-    const sy = d.y - camY + Math.sin(performance.now()/400 + d.ph)*3;
+function drawPowerups(){
+  for (const u of powerups){
+    if (u.got) continue;
+    const sx = u.x - camX, sy = u.y - camY + Math.sin(now*2 + u.ph)*4;
+    if (sx < -40 || sx > W+40) continue;
+    const cfg = POWER_STYLE[u.type];
+    ctx.save();
+    ctx.translate(sx, sy);
+    // glowing orb
+    halo(cfg.color, 0, 0, 38 + 4*Math.sin(now*4 + u.ph), 0.4);
+    ctx.fillStyle = cfg.color;
+    ctx.beginPath(); ctx.arc(0, 0, 10, 0, 6.283); ctx.fill();
+    ctx.fillStyle = 'rgba(255,255,255,.28)';
+    ctx.beginPath(); ctx.ellipse(-2.5, -5, 5, 2.6, -0.4, 0, 6.283); ctx.fill();
+    // rotating dashed ring
+    ctx.save();
+    ctx.rotate(now*1.5 + u.ph);
+    ctx.strokeStyle = cfg.color; ctx.lineWidth = 2; ctx.setLineDash([5,6]);
+    ctx.beginPath(); ctx.arc(0, 0, 17, 0, 6.283); ctx.stroke();
+    ctx.restore();
+    // icon
+    ctx.fillStyle = '#ffffff'; ctx.strokeStyle = '#ffffff';
+    drawPowerIcon(u.type, cfg.color);
+    ctx.restore();
+  }
+}
+
+function drawHoops(){
+  for (const hp of hoops){
+    if (hp.got) continue;
+    const sx = hp.x - camX, sy = hp.y - camY + Math.sin(now*2 + hp.ph)*3;
     if (sx < -30 || sx > W+30) continue;
     ctx.save();
     ctx.translate(sx, sy);
-    ctx.shadowBlur = 16; ctx.shadowColor = '#bfe9ff';
-    ctx.fillStyle = '#ffffff';
-    const w = 9, h = 13;
-    ctx.beginPath();
-    ctx.moveTo(0,-h); ctx.lineTo(w,-h*0.15); ctx.lineTo(0,h); ctx.lineTo(-w,-h*0.15);
-    ctx.closePath(); ctx.fill();
-    ctx.shadowBlur = 0;
-    ctx.fillStyle = 'rgba(150,210,255,.55)';
-    ctx.beginPath(); ctx.moveTo(0,-h); ctx.lineTo(w,-h*0.15); ctx.lineTo(0,h); ctx.closePath(); ctx.fill();
+    halo('#ffd23d', 0, 0, 46, 0.45);
+    ctx.beginPath(); ctx.ellipse(0, 0, 8, 32, 0, 0, 6.283);
+    ctx.strokeStyle = '#ffd23d'; ctx.globalAlpha = 0.25; ctx.lineWidth = 10; ctx.stroke();
+    ctx.globalAlpha = 1; ctx.lineWidth = 4; ctx.stroke();
+    ctx.strokeStyle = '#ffffff'; ctx.lineWidth = 1.4; ctx.globalAlpha = 0.8; ctx.stroke();
     ctx.restore();
+  }
+}
+
+function drawDiamonds(){
+  gemSprite = gemSprite || bakeGem();
+  for (const d of diamonds){
+    if (d.got) continue;
+    const sx = d.x - camX;
+    const sy = d.y - camY + Math.sin(now*2.5 + d.ph)*3;
+    if (sx < -30 || sx > W+30) continue;
+    const w = 40*(0.55 + 0.45*Math.abs(Math.cos(now*1.6 + d.ph)));   // slow spin
+    ctx.drawImage(gemSprite, sx - w/2, sy - 24, w, 48);
   }
 }
 
@@ -1540,13 +2074,11 @@ function drawLastScore(){
   ctx.globalAlpha = 0.9;
   // dashed hanging marker
   ctx.strokeStyle = '#ffffff'; ctx.lineWidth = 2; ctx.setLineDash([5,5]);
-  ctx.shadowBlur = 10; ctx.shadowColor = '#fff';
   ctx.beginPath(); ctx.moveTo(sx, sy - 90); ctx.lineTo(sx, sy); ctx.stroke();
   ctx.setLineDash([]);
   ctx.fillStyle = 'rgba(255,255,255,.12)';
   ctx.strokeStyle = '#ffffff';
   roundRect(sx-42, sy-116, 84, 26, 6); ctx.fill(); ctx.stroke();
-  ctx.shadowBlur = 0;
   ctx.fillStyle = '#fff'; ctx.font = '700 12px "Trebuchet MS", sans-serif';
   ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
   ctx.fillText('last score', sx, sy-103);
@@ -1591,25 +2123,50 @@ function drawGhost(){
   ctx.restore();
 }
 
+let beamFill = null;
+function drawHeadlight(alpha){
+  if (!beamFill){
+    beamFill = ctx.createLinearGradient(14, 0, 190, 0);
+    beamFill.addColorStop(0, 'rgba(255,246,208,.38)'); beamFill.addColorStop(0.35, 'rgba(255,246,208,.17)');
+    beamFill.addColorStop(1, 'rgba(255,246,208,0)');
+  }
+  ctx.save();
+  ctx.globalCompositeOperation = 'lighter'; ctx.globalAlpha = alpha; ctx.fillStyle = beamFill;
+  for (const s of [1, 0.55]){
+    ctx.beginPath(); ctx.moveTo(14, 0); ctx.lineTo(190, -30*s + 8); ctx.lineTo(190, 34*s + 8); ctx.lineTo(14, 1.6);
+    ctx.closePath(); ctx.fill();
+  }
+  ctx.restore();
+}
+
 function drawVehicle(){
   const p = player;
   const vc = skinColor() || palette.veh;
-  const sx = p.x - camX, sy = p.y - camY;
+  const speed = Math.hypot(p.vx, p.vy);
   ctx.save();
-  ctx.translate(sx, sy);
+  ctx.translate(p.x - camX, p.y - camY);
   // shield bubble / post-save blink
   if (POWER.shield || POWER.invuln > 0){
     ctx.save();
-    ctx.globalAlpha = POWER.shield ? 0.55 : 0.2 + 0.35*Math.abs(Math.sin(performance.now()/90));
+    ctx.globalAlpha = POWER.shield ? 0.55 : 0.2 + 0.35*Math.abs(Math.sin(now*11));
+    halo('#35e0ff', 0, 0, 48, 0.2);
     ctx.strokeStyle = '#7ff0ff'; ctx.lineWidth = 2.5;
-    ctx.shadowBlur = 16; ctx.shadowColor = '#35e0ff';
     ctx.beginPath(); ctx.arc(0, 0, 26, 0, 6.283); ctx.stroke();
     ctx.restore();
   }
   ctx.rotate(p.angle);
-  drawBike(vc, p.wheelAng);
+  drawHeadlight(0.75);
+  halo(vc, 0, 4, 38, 0.2);                                             // underglow
+  if (p.grounded) halo('#ffffff', -11, 14, 12, Math.min(0.7, speed/900)); // tyre on the line
+  if (holding && p.grounded){                                          // exhaust
+    halo(POWER.turbo > 0 ? '#ff9d2e' : vc, -17, 5, 8 + Math.random()*6, 0.7);
+  }
+  halo('#ff4066', -14, -7.4, holding ? 7 : 13, 0.9);                    // brake light when coasting
+  drawBike(vc, p.wheelAng, lean);
   ctx.restore();
 }
+
+const BIKE_DARK = '#160c26', BIKE_MID = '#2b1a44';
 
 // A sportbike in side view, facing right. Wheel positions match the physics
 // bodies exactly (WHEELS / WHEEL_R) so what you see is what collides.
@@ -1630,12 +2187,11 @@ function bodyPaint(vc){
   return g;
 }
 
-function drawBike(vc, spin){
-  const dark = '#160c26', mid = '#2b1a44';
+function drawBike(vc, spin, lean, wreck){
+  const dark = BIKE_DARK, mid = BIKE_MID;
 
   ctx.save();
   ctx.lineJoin = 'round'; ctx.lineCap = 'round';
-  ctx.shadowBlur = 16; ctx.shadowColor = vc;
 
   // --- rear suspension + swingarm (behind everything)
   ctx.strokeStyle = mid; ctx.lineWidth = 3;
@@ -1665,12 +2221,13 @@ function drawBike(vc, spin){
   ctx.closePath(); ctx.fill();
 
   // --- wheels (physics-accurate)
-  drawWheel(-11, 8, WHEEL_R, vc, spin);
-  drawWheel( 11, 8, WHEEL_R, vc, spin);
+  if (!wreck){
+    drawWheel(-11, 8, WHEEL_R, vc, spin);
+    drawWheel( 11, 8, WHEEL_R, vc, spin);
+  }
 
   // --- main bodywork: long, low and wedge-shaped — tail kicked up at the
   // back, fairing dropping to a pointed nose ahead of the front axle
-  ctx.shadowBlur = 18; ctx.shadowColor = vc;
   ctx.fillStyle = bodyPaint(vc);
   ctx.beginPath();
   ctx.moveTo(-14.6, -7.4);          // tail tip
@@ -1695,7 +2252,6 @@ function drawBike(vc, spin){
   }
 
   // darker vent panel along the fairing flank
-  ctx.shadowBlur = 0;
   ctx.fillStyle = dark; ctx.globalAlpha = 0.45;
   ctx.beginPath();
   ctx.moveTo(6.4, -3.4); ctx.quadraticCurveTo(11, -1.8, 13.6, 0.6);
@@ -1717,18 +2273,24 @@ function drawBike(vc, spin){
 
   // headlight in the nose
   ctx.fillStyle = '#fff8d8';
-  ctx.shadowBlur = 12; ctx.shadowColor = '#fff3b0';
   ctx.beginPath(); ctx.ellipse(13.8, 0.4, 1.8, 1.3, -0.5, 0, 6.283); ctx.fill();
   // tail light
-  ctx.fillStyle = '#ff4066'; ctx.shadowColor = '#ff4066'; ctx.shadowBlur = 8;
+  ctx.fillStyle = '#ff4066';
   ctx.beginPath(); ctx.ellipse(-13.4, -7.4, 1.1, 0.9, 0.3, 0, 6.283); ctx.fill();
-  ctx.shadowBlur = 0;
 
   // clip-on bars
   ctx.strokeStyle = mid; ctx.lineWidth = 1.8;
   ctx.beginPath(); ctx.moveTo(7.2, -4.4); ctx.lineTo(10.2, -3.2); ctx.stroke();
 
-  // --- rider tucked over the tank, in a lighter suit so the pose reads
+  if (!wreck) drawRider(vc, lean);
+  ctx.restore();
+}
+
+// Rider tucked over the tank, in a lighter suit so the pose reads.
+// `lean`: 1 = flat out on the throttle, -1 = pulling back into a backflip.
+function drawRider(vc, lean){
+  ctx.save();
+  ctx.lineJoin = 'round';
   const suit = '#3a2760';
   ctx.fillStyle = suit;
   // boot + shin tucked behind the fairing
@@ -1739,6 +2301,11 @@ function drawBike(vc, spin){
   ctx.beginPath();
   ctx.moveTo(-8.6, -6.2); ctx.lineTo(-2.6, -4.2); ctx.lineTo(-2.2, -7.2);
   ctx.lineTo(-8.2, -8.6); ctx.closePath(); ctx.fill();
+  // upper body pivots on the hip; the hand stays on the bar
+  const la = lean*0.16, lc = Math.cos(la), ls = Math.sin(la);
+  const shX = -8 + 9.6*lc + 5.6*ls, shY = -7 + 9.6*ls - 5.6*lc;   // shoulder, rotated about (-8,-7)
+  ctx.save();
+  ctx.translate(-8, -7); ctx.rotate(la); ctx.translate(8, 7);
   // arched back, shoulders down over the tank
   ctx.beginPath();
   ctx.moveTo(-9.2, -8.4);
@@ -1752,20 +2319,19 @@ function drawBike(vc, spin){
   ctx.beginPath();
   ctx.moveTo(-8.6, -8.8); ctx.quadraticCurveTo(-5.6, -13.6, 0.8, -14.2);
   ctx.stroke();
-  // arm down to the clip-on
-  ctx.strokeStyle = suit; ctx.lineWidth = 2.8; ctx.lineCap = 'round';
-  ctx.beginPath(); ctx.moveTo(1.6, -12.6); ctx.lineTo(8, -4.4); ctx.stroke();
   // helmet
   ctx.fillStyle = '#f2f0ff';
-  ctx.shadowBlur = 10; ctx.shadowColor = '#ffffff';
   ctx.beginPath(); ctx.arc(2.8, -14.4, 3.4, 0, 6.283); ctx.fill();
-  ctx.shadowBlur = 0;
   // visor sweeping forward
   ctx.fillStyle = vc;
   ctx.beginPath();
   ctx.moveTo(3.6, -16.2); ctx.quadraticCurveTo(6.2, -15.1, 5.9, -13.1);
   ctx.quadraticCurveTo(4.8, -13.5, 3.6, -13.4); ctx.closePath(); ctx.fill();
+  ctx.restore();
 
+  // arm down to the clip-on
+  ctx.strokeStyle = suit; ctx.lineWidth = 2.8; ctx.lineCap = 'round';
+  ctx.beginPath(); ctx.moveTo(shX, shY); ctx.lineTo(8, -4.4); ctx.stroke();
   ctx.restore();
 }
 
@@ -1777,9 +2343,7 @@ function drawWheel(cx, cy, r, vc, spin){
   ctx.lineWidth = 2; ctx.strokeStyle = '#38264f'; ctx.stroke();
   // rim
   ctx.beginPath(); ctx.arc(cx, cy, r*0.6, 0, 6.283);
-  ctx.strokeStyle = vc; ctx.lineWidth = 1.5;
-  ctx.shadowBlur = 8; ctx.shadowColor = vc; ctx.stroke();
-  ctx.shadowBlur = 0;
+  ctx.strokeStyle = vc; ctx.lineWidth = 1.5; ctx.stroke();
   // three-spoke rim, turning with road speed
   ctx.save();
   ctx.translate(cx, cy); ctx.rotate(spin);
@@ -1799,31 +2363,39 @@ function drawWheel(cx, cy, r, vc, spin){
 }
 
 function drawParticles(){
+  ctx.save();
+  ctx.globalCompositeOperation = 'lighter'; ctx.lineCap = 'round';
   for (const q of particles){
     const sx = q.x - camX, sy = q.y - camY;
-    const a = Math.max(0, q.life / q.max);
-    ctx.save();
-    ctx.globalAlpha = a;
-    ctx.shadowBlur = 10; ctx.shadowColor = q.color;
-    ctx.fillStyle = q.color;
-    ctx.fillRect(sx - q.size/2, sy - q.size/2, q.size, q.size);
-    ctx.restore();
+    if (sx < -20 || sx > W+20 || sy < -20 || sy > H+20) continue;
+    ctx.globalAlpha = Math.max(0, Math.min(1, q.life / q.max));
+    if (q.streak){
+      ctx.strokeStyle = q.color; ctx.lineWidth = q.size*0.7;
+      ctx.beginPath(); ctx.moveTo(sx, sy); ctx.lineTo(sx - q.vx*0.03, sy - q.vy*0.03); ctx.stroke();
+    } else {
+      const r = q.size*2.6;
+      ctx.drawImage(glowSprite(q.color), sx - r, sy - r, r*2, r*2);
+      ctx.fillStyle = q.color; ctx.fillRect(sx - q.size*0.35, sy - q.size*0.35, q.size*0.7, q.size*0.7);
+    }
   }
+  ctx.restore();
 }
 
 function drawFloaters(){
+  ctx.save();
+  ctx.font = '900 34px "Trebuchet MS", sans-serif';
+  ctx.textAlign = 'center'; ctx.textBaseline = 'middle'; ctx.lineJoin = 'round';
   for (const f of floaters){
     const sx = f.x - camX, sy = f.y - camY;
     const a = Math.min(1, f.life);
+    const pop = 1 + 0.5*Math.max(0, (f.life - 1.05)/0.15);   // quick punch-in
     ctx.save();
-    ctx.globalAlpha = a;
-    ctx.font = '900 34px "Trebuchet MS", sans-serif';
-    ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
-    ctx.shadowBlur = 18; ctx.shadowColor = f.color;
-    ctx.fillStyle = f.color;
-    ctx.fillText(f.text, sx, sy);
+    ctx.translate(sx, sy); ctx.scale(pop, pop);
+    ctx.strokeStyle = f.color; ctx.globalAlpha = a*0.16; ctx.lineWidth = 9; ctx.strokeText(f.text, 0, 0);
+    ctx.fillStyle = f.color; ctx.globalAlpha = a; ctx.fillText(f.text, 0, 0);
     ctx.restore();
   }
+  ctx.restore();
 }
 
 /* ---------------------------------------------------------------- utils */
@@ -1886,13 +2458,37 @@ window.addEventListener('appinstalled', ()=>{
   btnInstall.classList.add('hidden');
 });
 
-let last = performance.now();
-function frame(now){
-  let dt = (now - last) / 1000;
-  last = now;
-  if (dt > 0.05) dt = 0.05;   // clamp big gaps (tab switches)
-  update(dt);
-  draw();
+// Physics always advances in 1/60 s steps (what it was tuned for), so the ride
+// feels the same at 60, 90 or 144 Hz. Drawing blends the last two steps.
+const STEP = 1/60;
+const pose = { x:0, y:0, angle:0, wheelAng:0, camX:0, camY:0 };
+function savePose(){
+  pose.x = player.x; pose.y = player.y; pose.angle = player.angle; pose.wheelAng = player.wheelAng;
+  pose.camX = camX; pose.camY = camY;
+}
+function drawBetween(t, dt){
+  const p = player, x = p.x, y = p.y, a = p.angle, wa = p.wheelAng, cx = camX, cy = camY, gt = ghostT;
+  const back = 1 - t;
+  p.x -= (x - pose.x)*back; p.y -= (y - pose.y)*back;
+  p.angle -= normAngle(a - pose.angle)*back; p.wheelAng -= (wa - pose.wheelAng)*back;
+  camX -= (cx - pose.camX)*back; camY -= (cy - pose.camY)*back;
+  ghostT = Math.max(0, gt - STEP*back);
+  draw(dt);
+  p.x = x; p.y = y; p.angle = a; p.wheelAng = wa; camX = cx; camY = cy; ghostT = gt;
+}
+function normAngle(a){ return a - Math.PI*2*Math.round(a/(Math.PI*2)); }
+
+resize();
+savePose();
+let last = performance.now(), acc = 0;
+function frame(t){
+  const ms = t - last;
+  last = t;
+  watchFrame(ms);
+  const dt = Math.min(Math.max(ms, 0)/1000, 0.05);   // clamp big gaps (tab switches)
+  acc += dt;
+  while (acc >= STEP){ savePose(); update(STEP); acc -= STEP; }
+  drawBetween(acc/STEP, dt);
   requestAnimationFrame(frame);
 }
 requestAnimationFrame(frame);

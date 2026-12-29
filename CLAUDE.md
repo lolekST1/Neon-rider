@@ -22,7 +22,7 @@ Przy każdej nowej wersji zwiększ stałą `VERSION` w `index.html`. Jest ona wy
 w prawym dolnym rogu ekranu (`v<VERSION>`) — dzięki temu od razu widać, która wersja
 jest opublikowana (pomaga potwierdzić, że cache się odświeżył).
 
-**Aktualna wersja: 2.2**
+**Aktualna wersja: 3.0**
 
 ## PWA
 Gra jest instalowalna i działa offline. Pliki towarzyszące:
@@ -43,12 +43,13 @@ Ikony generowane są skryptem rysującym je na Canvasie w stylu gry (neonowy tor
 # Stan projektu i architektura
 
 ## Struktura
-Cała gra to **jeden plik `index.html`** (~1900 linii): fizyka, grafika, dźwięk, UI.
-Bez bibliotek, bez builda — czysty Canvas 2D + Web Audio API.
+Cała gra to **jeden plik `index.html`** (~2500 linii): fizyka, grafika, dźwięk, UI.
+Bez bibliotek, bez builda — Canvas 2D + WebGL2 (efekty) + Web Audio API.
 
 Sekcje w pliku (oznaczone komentarzami `/* ---- nazwa ---- */`):
 `palettes` → `terrain` → `audio` → `game state` → `helpers` → `lifecycle` →
-`input` → `update` → `render` → `utils` → `loop` → `PWA`
+`input` → `update` → `fx (WebGL2)` → `quality` → `baked art` → `render` → `utils` →
+`loop` → `PWA`
 
 ## Fizyka (najważniejsza atrakcja gry — traktuj z szacunkiem)
 Motocykl to **ciało sztywne 2D z dwoma kołami**, symulowane w **6 podkrokach** na klatkę.
@@ -94,6 +95,20 @@ Główne stałe (wszystkie na początku sekcji fizyki): `GRAVITY 1200`, `ENGINE_
   z paletą poziomu), PINK 60, VENOM 120, ICE 180, GHOST 250, GOLD 400.
   GOLD to **metaliczne wykończenie** (pola `metal`/`edge`/`sparkle` w definicji skina) —
   gradient z wędrującym połyskiem, polerowana krawędź, iskrzący ślad.
+
+## Grafika sceny (od 3.0)
+- **Dwa canvasy**: `#game` (scena 2D) i nad nim `#fx` (WebGL2). `Fx.render()` kopiuje scenę
+  do tekstury i dokłada bloom, falę uderzeniową, rozszczepienie kolorów i winietę. Bez WebGL2
+  lub po utracie kontekstu `#fx` jest ukrywany i widać zwykłą scenę 2D.
+- **Nie używaj `shadowBlur`** — poświatę daje bloom, `halo()` albo dodatkowe obrysy.
+- **`artFor(palette)`** rysuje raz słońce, góry, miasto itd.; pamięć czyści `resize()`.
+- **Kolory toru i tła bierz z `col`** (płynne przejście między paletami), a kolory cząsteczek
+  i `halo()` z `palette`, bo `glowSprite` zapamiętuje każdy kolor.
+- Pole `sky` w `PALETTES` wybiera detal nieba z `WEATHER`.
+- **Stały krok fizyki** `STEP = 1/60`; `drawBetween()` na czas rysowania podstawia
+  pozycje pośrednie, więc w `draw*` nie zmieniaj stanu gry.
+- **`QUALITY` / `watchFrame`** — przy długich klatkach spada rozdzielczość, potem bloom.
+- `prefers-reduced-motion` wyłącza wstrząsy, falę i błyski.
 
 ## Grafika motoru
 `drawBike()` rysuje ścigacza z boku: felgi trójramienne obracające się z prędkością,

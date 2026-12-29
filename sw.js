@@ -6,7 +6,7 @@
  *   - icons, manifest          : cache-first (they rarely change)
  * Bump CACHE when shipping a release so stale entries are dropped.
  */
-const CACHE = 'slider-v1';
+const CACHE = 'slider-v2';
 
 const ASSETS = [
   './',

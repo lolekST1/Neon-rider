@@ -31,7 +31,10 @@ fullscreen and **works completely offline**.
   impacts, ballistic launches off crests, backflip torque in the air, and landings that pivot
   from the rear wheel onto the front — no snapping. A crash only happens when the chassis or
   the rider touches the line; wheels-first is always safe.
-- Neon / cyberpunk styling with glow, a parallax grid backdrop and drifting geometric shapes.
+- Synthwave scenery: striped sun, parallax hills and skyline, a scrolling grid, and a different
+  sky detail per level (meteors, rain, aurora, embers, shapes, snow).
+- WebGL2 post-processing (bloom, shockwave, colour split) with a plain Canvas 2D fallback.
+- Fixed-step physics and automatic quality scaling.
 - Track, vehicle and title colours cycle per level.
 - Collectible diamonds, distance score, floating praise (`smooth!`, `great!`, `aced!`, `WOW!`).
 - A `last score` marker hangs on the track where you crashed last run.
@@ -41,5 +44,5 @@ fullscreen and **works completely offline**.
 
 - Installable PWA with offline play, app icons and a fullscreen display mode.
 
-The game itself lives entirely in `index.html` — pure Canvas 2D, no external libraries.
+The game itself lives entirely in `index.html` — Canvas 2D + WebGL2, no external libraries.
 `manifest.webmanifest`, `sw.js` and `icons/` only add the installable/offline layer.
