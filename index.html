@@ -28,8 +28,10 @@
     touch-action: none; -webkit-tap-highlight-color: transparent;
     user-select: none; -webkit-user-select: none;
   }
-  #game { display: block; width: 100vw; height: 100vh; cursor: pointer; }
-  #fx { position: fixed; inset: 0; width: 100vw; height: 100vh; pointer-events: none; }
+  /* not 100vh: on phones that includes the area hidden behind the address bar */
+  #game, #fx { position: fixed; inset: 0; display: block; width: 100%; height: 100%; }
+  #game { cursor: pointer; }
+  #fx { pointer-events: none; }
 
   /* ---------- HUD ---------- */
   .overlay { position: fixed; inset: 0; pointer-events: none; z-index: 10; }
@@ -286,26 +288,35 @@
    HTML5 Canvas + WebGL2 post-processing + Web Audio API. No external libraries.
    ========================================================================= */
 
-const VERSION = '3.0';   // bump on every released version
+const VERSION = '3.1';   // bump on every released version
 document.getElementById('version').textContent = 'v' + VERSION;
 
 const canvas = document.getElementById('game');
 const ctx = canvas.getContext('2d', { alpha:false });
 
-let W = 0, H = 0, DPR = 1;
+// W and H are the visible area in world units and DPR is canvas pixels per unit.
+// Narrow screens zoom out so that at least MIN_VIEW_W units of track stay visible.
+const MIN_VIEW_W = 680;
+let W = 0, H = 0, DPR = 1, bikeAt = 0.32;   // bikeAt: bike's place across the screen
+let sizeDirty = false;
 function resize() {
+  sizeDirty = false;
   const q = QUALITY[quality];
-  DPR = Math.min(window.devicePixelRatio || 1, q.cap) * q.scale;
-  W = window.innerWidth; H = window.innerHeight;
+  const cw = canvas.clientWidth || window.innerWidth, ch = canvas.clientHeight || window.innerHeight;
+  const zoom = Math.min(1, cw / MIN_VIEW_W);
+  DPR = Math.min(window.devicePixelRatio || 1, q.cap) * q.scale * zoom;
+  W = cw / zoom; H = ch / zoom;
+  bikeAt = zoom < 1 ? 0.25 : 0.32;
   canvas.width = Math.floor(W * DPR);
   canvas.height = Math.floor(H * DPR);
-  canvas.style.width = W + 'px';
-  canvas.style.height = H + 'px';
   ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
   artCache = new Map(); gemSprite = null; skyKey = '';   // baked at the old size
   Fx.resize(canvas.width, canvas.height);
 }
-window.addEventListener('resize', resize);
+// Applied at the start of the next frame, because resizing a canvas blanks it.
+const markResize = () => { sizeDirty = true; };
+window.addEventListener('resize', markResize);
+if (window.ResizeObserver) new ResizeObserver(markResize).observe(canvas);
 
 /* ---------------------------------------------------------------- palettes */
 // Each level (round) recolours the track, the vehicle and the background glow.
@@ -792,7 +803,7 @@ function startGame(){
   player.angle = terrainSlope(startX);
   player.grounded = true; player.spin = 0; player.airTime = 0;
   player.jumpPending = false;
-  camX = player.x - W*0.32;
+  camX = player.x - W*bikeAt;
   camY = player.y - H*0.5;
   powerups = [];
   nextPowerX = startX + 1600;
@@ -1262,7 +1273,7 @@ function update(dt){
   }
 
   // camera follow (smooth)
-  const tx = p.x - W*0.32;
+  const tx = p.x - W*bikeAt;
   const ty = p.y - H*0.52;
   camX += (tx - camX) * Math.min(1, 8*dt);
   camY += (ty - camY) * Math.min(1, 5*dt);
@@ -2484,6 +2495,7 @@ let last = performance.now(), acc = 0;
 function frame(t){
   const ms = t - last;
   last = t;
+  if (sizeDirty) resize();
   watchFrame(ms);
   const dt = Math.min(Math.max(ms, 0)/1000, 0.05);   // clamp big gaps (tab switches)
   acc += dt;

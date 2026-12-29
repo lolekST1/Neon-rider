@@ -22,7 +22,7 @@ Przy każdej nowej wersji zwiększ stałą `VERSION` w `index.html`. Jest ona wy
 w prawym dolnym rogu ekranu (`v<VERSION>`) — dzięki temu od razu widać, która wersja
 jest opublikowana (pomaga potwierdzić, że cache się odświeżył).
 
-**Aktualna wersja: 3.0**
+**Aktualna wersja: 3.1**
 
 ## PWA
 Gra jest instalowalna i działa offline. Pliki towarzyszące:
@@ -101,6 +101,10 @@ Główne stałe (wszystkie na początku sekcji fizyki): `GRAVITY 1200`, `ENGINE_
 - **Dwa canvasy**: `#game` (scena 2D) i nad nim `#fx` (WebGL2). `Fx.render()` kopiuje scenę
   do tekstury i dokłada bloom, falę uderzeniową, rozszczepienie kolorów i winietę. Bez WebGL2
   lub po utracie kontekstu `#fx` jest ukrywany i widać zwykłą scenę 2D.
+- **Rozmiar i zoom** (`resize`): rozmiar bierz z pola canvasu w CSS (`clientWidth/Height`), nigdy
+  z `100vh`, bo na telefonie obejmuje ono obszar pod paskiem adresu i rozciąga obraz. `W`/`H` są
+  w jednostkach świata, a `DPR` to piksele canvasu na jednostkę. Wąskie ekrany oddalają kamerę
+  tak, by było widać co najmniej `MIN_VIEW_W` jednostek toru.
 - **Nie używaj `shadowBlur`** — poświatę daje bloom, `halo()` albo dodatkowe obrysy.
 - **`artFor(palette)`** rysuje raz słońce, góry, miasto itd.; pamięć czyści `resize()`.
 - **Kolory toru i tła bierz z `col`** (płynne przejście między paletami), a kolory cząsteczek
