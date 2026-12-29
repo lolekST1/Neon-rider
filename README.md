@@ -40,8 +40,9 @@ fullscreen and **works completely offline**.
 - A `last score` marker hangs on the track where you crashed last run.
 - Explosion particle effects and screen shake.
 - Web Audio API sound effects (jump, gem, land, crash) and a looping synth-wave backing track.
-- Persistent best distance / gem count via `localStorage`.
-
+- Chasms, retracting spikes, aerial hoops, power-ups, a combo multiplier and storm / night zones.
+- Best-run ghost, daily missions and a garage with bike skins bought for diamonds.
+- Persistent best distance, wallet, skins and missions via `localStorage`.
 - Installable PWA with offline play, app icons and a fullscreen display mode.
 
 The game itself lives entirely in `index.html` — Canvas 2D + WebGL2, no external libraries.

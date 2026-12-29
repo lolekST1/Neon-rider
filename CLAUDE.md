@@ -52,7 +52,8 @@ Sekcje w pliku (oznaczone komentarzami `/* ---- nazwa ---- */`):
 `loop` → `PWA`
 
 ## Fizyka (najważniejsza atrakcja gry — traktuj z szacunkiem)
-Motocykl to **ciało sztywne 2D z dwoma kołami**, symulowane w **6 podkrokach** na klatkę.
+Motocykl to **ciało sztywne 2D z dwoma kołami**, symulowane w **6 podkrokach** na każdy
+stały krok 1/60 s (niezależnie od odświeżania ekranu).
 Każde koło koliduje z torem osobno (impulsy w punkcie kontaktu), dzięki czemu lądowanie
 na tylnym kole **płynnie** przenosi motor na przednie — bez przeskakiwania kąta.
 
@@ -127,7 +128,7 @@ i nie da się doscrollować. Dla ekranów `max-height: 560px` jest kompaktowy la
 # Jak pracować (sprawdzony workflow)
 
 ## Testowanie
-Chromium jest preinstalowany. Instalacja sterownika i test:
+W środowisku chmurowym Chromium jest preinstalowany. Instalacja sterownika i test:
 ```bash
 npm init -y >/dev/null 2>&1 && npm install playwright-core >/dev/null 2>&1
 # skrypt testowy MUSI leżeć w katalogu projektu (inaczej nie znajdzie modułu)
@@ -151,8 +152,8 @@ nie przez odpytywanie z zewnątrz — to zaniża wynik. W kontenerze bez GPU ~30
 nie regresja.
 
 ## Weryfikacja deployu
-Ruch wychodzący do `github.io` jest **zablokowany przez proxy**, więc nie da się pobrać
-opublikowanej strony. Zamiast tego sprawdzaj build przez API:
+Na komputerze lokalnym pobierz opublikowaną stronę i sprawdź w niej `VERSION`. W środowisku
+chmurowym ruch do `github.io` jest **zablokowany przez proxy**, więc tam sprawdzaj build przez API:
 ```bash
 curl -sS -H "Accept: application/vnd.github+json" \
   "https://api.github.com/repos/lolekST1/Neon-rider/actions/runs?event=dynamic&per_page=1"
